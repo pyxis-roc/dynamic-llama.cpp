@@ -987,6 +987,7 @@ public:
     ggml_cgraph * gf;
 
     int64_t max_nodes;
+    int64_t generation = 0;
 
 private:
     // keep a copy of the previous graph parameters

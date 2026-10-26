@@ -751,6 +751,7 @@ extern "C" {
 
     GGML_API void    ggml_print_object (const struct ggml_object * obj);
     GGML_API void    ggml_print_objects(const struct ggml_context * ctx);
+    GGML_API void    ggml_print_graph_tensor_sizes(const struct ggml_cgraph * cgraph);
 
     GGML_API int64_t ggml_nelements (const struct ggml_tensor * tensor);
     GGML_API int64_t ggml_nrows     (const struct ggml_tensor * tensor);

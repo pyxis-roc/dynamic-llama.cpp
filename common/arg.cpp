@@ -57,6 +57,27 @@
 using json = common_json;
 using namespace common_arg_utils;
 
+static bool common_eval_ggml_graph(ggml_tensor * tensor, bool ask, void *) {
+    if (ask) {
+        auto shape = [](const ggml_tensor * t) {
+            return string_format("[%" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 "]",
+                    t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
+        };
+        std::string sizes = string_format("((%s %s)", ggml_op_name(tensor->op), shape(tensor).c_str());
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (tensor->src[i]) {
+                sizes += " " + shape(tensor->src[i]);
+            }
+        }
+        sizes += ")";
+        LOG_INF("eval_ggml_graph: ggml_cgraph tensor size: tensor = %p, %s\n", (void *) tensor, sizes.c_str());
+        // All nodes are run separately.
+        return true;
+    }
+    // Always run computation graph
+    return true;
+}
+
 static std::initializer_list<enum llama_example> mmproj_examples = {
     LLAMA_EXAMPLE_MTMD,
     LLAMA_EXAMPLE_SERVER,
@@ -1492,6 +1513,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.server_base = value;
         }
     ).set_examples({LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--eval-ggml-graph"},
+        "experimental: log operator shapes at INFO level before and after evaluation (synchronizes every node)",
+        [](common_params & params) {
+            params.cb_eval = common_eval_ggml_graph;
+            params.cb_eval_user_data = nullptr;
+        }
+    ));
     add_opt(common_arg(
         {"--verbose-prompt"},
         string_format("print a verbose prompt before generation (default: %s)", params.verbose_prompt ? "true" : "false"),

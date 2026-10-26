@@ -1275,6 +1275,60 @@ static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size 
 
 ////////////////////////////////////////////////////////////////////////////////
 
+static int print_tensor_size(char *buf, size_t size, const struct ggml_tensor * t) {
+    return snprintf(buf, size, "[%ld %ld %ld %ld]", t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
+}
+
+static int print_tensor_size_single(char *buf, size_t size, const struct ggml_tensor *t) {
+    if (size == 0) {
+        return 0;
+    }
+
+    int n = snprintf(buf, size, "((%s ", ggml_op_name(t->op));
+    size_t written = n < 0 ? 0 : MIN((size_t) n, size - 1);
+
+    if (written < size - 1) {
+        n = print_tensor_size(buf + written, size - written, t);
+        written += n < 0 ? 0 : MIN((size_t) n, size - written - 1);
+    }
+
+    if (written < size - 1) {
+        buf[written++] = ')';
+        buf[written] = '\0';
+    }
+
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (t->src[i] == NULL || written == size - 1) {
+            continue;
+        }
+
+        buf[written++] = ' ';
+        buf[written] = '\0';
+
+        n = print_tensor_size(buf + written, size - written, t->src[i]);
+        written += n < 0 ? 0 : MIN((size_t) n, size - written - 1);
+    }
+
+    if (written < size - 1) {
+        buf[written++] = ')';
+        buf[written] = '\0';
+    }
+
+    return (int) written;
+}
+
+static void log_tensor_size_single(const struct ggml_tensor * t) {
+    char buf[1024];
+    int n = 0;
+    n += snprintf(buf + n, sizeof(buf) - n, "ggml size_info: ");
+    n += print_tensor_size_single(buf + n, sizeof(buf) - n, t);
+    if (n < (int) sizeof(buf) - 1) {
+        buf[n++] = '\n';
+    }
+    buf[n] = '\0';
+    GGML_LOG_DEBUG(buf);
+}
+
 void ggml_print_object(const struct ggml_object * obj) {
     GGML_LOG_INFO(" - ggml_object: type = %d, offset = %zu, size = %zu, next = %p\n",
             obj->type, obj->offs, obj->size, (const void *) obj->next);
@@ -1292,6 +1346,30 @@ void ggml_print_objects(const struct ggml_context * ctx) {
 
     GGML_LOG_INFO("%s: --- end ---\n", __func__);
 }
+
+static void print_graph_tensor_size(const struct ggml_cgraph * cgraph, const struct ggml_tensor * t) {
+    char buf[1024];
+    int n = 0;
+    n += snprintf(buf + n, sizeof(buf) - n, "ggml_cgraph tensor size: graph = %p, tensor = %p, ", (const void*)cgraph, (const void*) t);
+    n += print_tensor_size_single(buf + n, sizeof(buf) - n, t);
+    if (n < (int) sizeof(buf) - 1) {
+        buf[n++] = '\n';
+    }
+    buf[n] = '\0';
+    GGML_LOG_INFO(buf);
+}
+
+void ggml_print_graph_tensor_sizes(const struct ggml_cgraph * cgraph) {
+    // for (int i=0; i<cgraph->n_leafs; ++i) {
+    //     const struct ggml_tensor * t = cgraph->leafs[i];
+    //     print_graph_tensor_size(t);
+    // }
+    for (int i=0; i<cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * t = cgraph->nodes[i];
+        print_graph_tensor_size(cgraph, t);
+    }
+}
+
 
 int64_t ggml_nelements(const struct ggml_tensor * tensor) {
     static_assert(GGML_MAX_DIMS == 4, "GGML_MAX_DIMS is not 4 - update this function");
@@ -2046,6 +2124,7 @@ struct ggml_tensor * ggml_get_tensor(struct ggml_context * ctx, const char * nam
 
 ////////////////////////////////////////////////////////////////////////////////
 
+
 // ggml_dup
 
 static struct ggml_tensor * ggml_dup_impl(
@@ -2056,6 +2135,8 @@ static struct ggml_tensor * ggml_dup_impl(
 
     result->op     = GGML_OP_DUP;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2086,6 +2167,8 @@ static struct ggml_tensor * ggml_add_impl(
     result->op     = GGML_OP_ADD;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2126,6 +2209,8 @@ static struct ggml_tensor * ggml_add_cast_impl(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2155,6 +2240,8 @@ struct ggml_tensor * ggml_add_id(
     result->src[1] = b;
     result->src[2] = ids;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2173,6 +2260,8 @@ static struct ggml_tensor * ggml_add1_impl(
     result->op     = GGML_OP_ADD1;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2217,6 +2306,8 @@ static struct ggml_tensor * ggml_acc_impl(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2257,6 +2348,8 @@ static struct ggml_tensor * ggml_sub_impl(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2288,6 +2381,8 @@ static struct ggml_tensor * ggml_mul_impl(
     result->op     = GGML_OP_MUL;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2321,6 +2416,8 @@ static struct ggml_tensor * ggml_div_impl(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2349,6 +2446,8 @@ static struct ggml_tensor * ggml_sqr_impl(
     result->op     = GGML_OP_SQR;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2375,6 +2474,8 @@ static struct ggml_tensor * ggml_sqrt_impl(
     result->op     = GGML_OP_SQRT;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2400,6 +2501,8 @@ static struct ggml_tensor * ggml_log_impl(
 
     result->op     = GGML_OP_LOG;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2451,6 +2554,8 @@ static struct ggml_tensor * ggml_sin_impl(
     result->op     = GGML_OP_SIN;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2477,6 +2582,8 @@ static struct ggml_tensor * ggml_cos_impl(
     result->op     = GGML_OP_COS;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2502,6 +2609,8 @@ struct ggml_tensor * ggml_sum(
     result->op     = GGML_OP_SUM;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2520,6 +2629,8 @@ struct ggml_tensor * ggml_sum_rows(
     result->op     = GGML_OP_SUM_ROWS;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2535,6 +2646,8 @@ struct ggml_tensor * ggml_cumsum(
     result->op     = GGML_OP_CUMSUM;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2548,6 +2661,8 @@ struct ggml_tensor * ggml_mean(
 
     result->op     = GGML_OP_MEAN;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2564,6 +2679,8 @@ struct ggml_tensor * ggml_argmax(
 
     result->op     = GGML_OP_ARGMAX;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2582,6 +2699,8 @@ struct ggml_tensor * ggml_count_equal(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2597,6 +2716,8 @@ struct ggml_tensor * ggml_repeat(
 
     result->op     = GGML_OP_REPEAT;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2618,6 +2739,8 @@ struct ggml_tensor * ggml_repeat_4d(
     result->op     = GGML_OP_REPEAT;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2633,6 +2756,8 @@ struct ggml_tensor * ggml_repeat_back(
 
     result->op     = GGML_OP_REPEAT_BACK;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2664,6 +2789,8 @@ struct ggml_tensor * ggml_concat(
     result->op     = GGML_OP_CONCAT;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2780,6 +2907,8 @@ struct ggml_tensor * ggml_leaky_relu(
     result->op     = GGML_OP_LEAKY_RELU;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2873,6 +3002,8 @@ struct ggml_tensor * ggml_xielu(
     result->op     = GGML_OP_UNARY;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -2887,6 +3018,8 @@ struct ggml_tensor * ggml_silu_back(
     result->op     = GGML_OP_SILU_BACK;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -2946,6 +3079,8 @@ static struct ggml_tensor * ggml_glu_impl(
     result->op     = GGML_OP_GLU;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3165,6 +3300,8 @@ static struct ggml_tensor * ggml_norm_impl(
     result->op     = GGML_OP_NORM;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3195,6 +3332,8 @@ static struct ggml_tensor * ggml_rms_norm_impl(
 
     result->op     = GGML_OP_RMS_NORM;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3228,6 +3367,8 @@ struct ggml_tensor * ggml_rms_norm_back(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3246,6 +3387,8 @@ static struct ggml_tensor * ggml_group_norm_impl(
 
     result->op     = GGML_OP_GROUP_NORM;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3279,6 +3422,8 @@ static struct ggml_tensor * ggml_l2_norm_impl(
 
     result->op     = GGML_OP_L2_NORM;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3402,6 +3547,8 @@ struct ggml_tensor * ggml_mul_mat(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3464,6 +3611,8 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[1] = b;
     result->src[2] = ids;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3492,6 +3641,8 @@ struct ggml_tensor * ggml_out_prod(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3512,6 +3663,8 @@ static struct ggml_tensor * ggml_scale_impl(
 
     result->op     = GGML_OP_SCALE;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3569,6 +3722,8 @@ static struct ggml_tensor * ggml_set_impl(
     result->op     = GGML_OP_SET;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3649,6 +3804,8 @@ static struct ggml_tensor * ggml_cpy_impl(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3671,6 +3828,8 @@ struct ggml_tensor * ggml_cast(
     result->src[1] = result; // note: this self-reference might seem redundant, but it's actually needed by some
                              //       backends for consistency with ggml_cpy_impl() above
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3684,6 +3843,8 @@ static struct ggml_tensor * ggml_cont_impl(
 
     result->op     = GGML_OP_CONT;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3734,6 +3895,8 @@ struct ggml_tensor * ggml_cont_4d(
     result->op     = GGML_OP_CONT;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3753,6 +3916,8 @@ struct ggml_tensor * ggml_reshape(
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3769,6 +3934,8 @@ struct ggml_tensor * ggml_reshape_1d(
 
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3788,6 +3955,8 @@ struct ggml_tensor * ggml_reshape_2d(
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3806,6 +3975,8 @@ struct ggml_tensor * ggml_reshape_3d(
 
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3827,6 +3998,8 @@ struct ggml_tensor * ggml_reshape_4d(
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3843,6 +4016,8 @@ static struct ggml_tensor * ggml_view_impl(
 
     result->op     = GGML_OP_VIEW;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -3978,6 +4153,8 @@ struct ggml_tensor * ggml_permute(
     int32_t params[] = { axis0, axis1, axis2, axis3 };
     ggml_set_op_params(result, params, sizeof(params));
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -3997,6 +4174,8 @@ struct ggml_tensor * ggml_transpose(
 
     result->op     = GGML_OP_TRANSPOSE;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4023,6 +4202,8 @@ struct ggml_tensor * ggml_get_rows(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -4043,6 +4224,8 @@ struct ggml_tensor * ggml_get_rows_back(
     result->op     = GGML_OP_GET_ROWS_BACK;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4074,6 +4257,8 @@ struct ggml_tensor * ggml_set_rows(
     result->src[1] = c;
     result->src[2] = a; // note: order is weird due to legacy reasons (https://github.com/ggml-org/llama.cpp/pull/16063#discussion_r2385795931)
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -4089,6 +4274,8 @@ struct ggml_tensor * ggml_diag(
 
     result->op     = GGML_OP_DIAG;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4107,6 +4294,8 @@ static struct ggml_tensor * ggml_diag_mask_inf_impl(
 
     result->op     = GGML_OP_DIAG_MASK_INF;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4139,6 +4328,8 @@ static struct ggml_tensor * ggml_diag_mask_zero_impl(
 
     result->op     = GGML_OP_DIAG_MASK_ZERO;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4225,6 +4416,8 @@ static struct ggml_tensor * ggml_soft_max_impl(
     result->src[0] = a;
     result->src[1] = mask;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -4291,6 +4484,8 @@ static struct ggml_tensor * ggml_soft_max_ext_back_impl(
 
     memcpy((float *) result->op_params + 0, &scale,    sizeof(float));
     memcpy((float *) result->op_params + 1, &max_bias, sizeof(float));
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4370,6 +4565,8 @@ static struct ggml_tensor * ggml_rope_impl(
     result->src[0] = a;
     result->src[1] = b;
     result->src[2] = c;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4551,6 +4748,8 @@ struct ggml_tensor * ggml_rope_ext_back(
     struct ggml_tensor * result = ggml_rope_ext(
         ctx, a, b, c, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
     result->op = GGML_OP_ROPE_BACK;
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -4572,6 +4771,8 @@ struct ggml_tensor * ggml_rope_multi_back(
     struct ggml_tensor * result = ggml_rope_multi(
         ctx, a, b, c, n_dims, sections, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
     result->op = GGML_OP_ROPE_BACK;
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -4637,6 +4838,8 @@ struct ggml_tensor * ggml_im2col(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -4659,6 +4862,8 @@ struct ggml_tensor * ggml_im2col_back(
     result->op     = GGML_OP_IM2COL_BACK;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4759,6 +4964,8 @@ struct ggml_tensor * ggml_col2im_1d(
     result->op     = GGML_OP_COL2IM_1D;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -4794,6 +5001,8 @@ GGML_API struct ggml_tensor * ggml_conv_transpose_1d(
     result->op     = GGML_OP_CONV_TRANSPOSE_1D;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4873,6 +5082,8 @@ struct ggml_tensor * ggml_im2col_3d(
     result->op     = GGML_OP_IM2COL_3D;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -4992,6 +5203,8 @@ struct ggml_tensor * ggml_conv_2d_dw_direct(
     result->op     = GGML_OP_CONV_2D_DW;
     result->src[0] = a;
     result->src[1] = b;
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5029,6 +5242,8 @@ struct ggml_tensor * ggml_conv_2d_direct(
     result->op = GGML_OP_CONV_2D;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5080,6 +5295,8 @@ struct ggml_tensor * ggml_conv_3d_direct(
     result->src[0] = a;
     result->src[1] = b;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5109,6 +5326,8 @@ struct ggml_tensor * ggml_conv_transpose_2d_p0(
     result->op     = GGML_OP_CONV_TRANSPOSE_2D;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5144,6 +5363,8 @@ struct ggml_tensor * ggml_pool_1d(
     result->op     = GGML_OP_POOL_1D;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5177,6 +5398,8 @@ struct ggml_tensor * ggml_pool_2d(
     result->op     = GGML_OP_POOL_2D;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5200,6 +5423,8 @@ struct ggml_tensor * ggml_pool_2d_back(
     result->op     = GGML_OP_POOL_2D_BACK;
     result->src[0] = a;
     result->src[1] = af;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5225,6 +5450,8 @@ static struct ggml_tensor * ggml_interpolate_impl(
 
     result->op     = GGML_OP_UPSCALE;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5316,6 +5543,8 @@ struct ggml_tensor * ggml_pad_ext(
     result->op     = GGML_OP_PAD;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5366,6 +5595,8 @@ struct ggml_tensor * ggml_pad_reflect_1d(
     result->op     = GGML_OP_PAD_REFLECT_1D;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5394,6 +5625,8 @@ struct ggml_tensor * ggml_roll(
     result->op     = GGML_OP_ROLL;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5412,6 +5645,8 @@ struct ggml_tensor * ggml_timestep_embedding(
 
     result->op     = GGML_OP_TIMESTEP_EMBEDDING;
     result->src[0] = timesteps;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5434,6 +5669,8 @@ struct ggml_tensor * ggml_tri(
     result->op = GGML_OP_TRI;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5453,6 +5690,8 @@ static struct ggml_tensor * ggml_fill_impl(
 
     result->op = GGML_OP_FILL;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5485,6 +5724,8 @@ struct ggml_tensor * ggml_argsort(
 
     result->op     = GGML_OP_ARGSORT;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5520,6 +5761,8 @@ struct ggml_tensor * ggml_top_k(
     result->op     = GGML_OP_TOP_K;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5541,6 +5784,8 @@ struct ggml_tensor * ggml_arange(
     ggml_set_op_params_f32(result, 2, step);
 
     result->op = GGML_OP_ARANGE;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5587,6 +5832,8 @@ struct ggml_tensor * ggml_flash_attn_ext(
     result->src[1] = k;
     result->src[2] = v;
     result->src[3] = mask;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5704,6 +5951,8 @@ struct ggml_tensor * ggml_flash_attn_back(
     result->src[2] = v;
     result->src[3] = d;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5731,6 +5980,8 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5802,6 +6053,7 @@ struct ggml_tensor * ggml_ssm_scan(
     result->src[6] = ids;
 
     ggml_set_op_params_i32(result, 0, (int32_t) K);
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5832,6 +6084,8 @@ struct ggml_tensor * ggml_win_part(
     result->op     = GGML_OP_WIN_PART;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5854,6 +6108,8 @@ struct ggml_tensor * ggml_win_unpart(
     result->op     = GGML_OP_WIN_UNPART;
     result->src[0] = a;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -5872,6 +6128,8 @@ struct ggml_tensor * ggml_get_rel_pos(
 
     result->op     = GGML_OP_GET_REL_POS;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5901,6 +6159,8 @@ static struct ggml_tensor * ggml_add_rel_pos_impl(
     result->src[0] = a;
     result->src[1] = pw;
     result->src[2] = ph;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -5961,6 +6221,8 @@ struct ggml_tensor * ggml_rwkv_wkv6(
     result->src[4] = td;
     result->src[5] = state;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -6003,6 +6265,8 @@ struct ggml_tensor * ggml_gated_linear_attn(
     result->src[2] = q;
     result->src[3] = g;
     result->src[4] = state;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6052,6 +6316,8 @@ struct ggml_tensor * ggml_rwkv_wkv7(
     result->src[5] = b;
     result->src[6] = state;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -6070,6 +6336,8 @@ static struct ggml_tensor * ggml_unary_impl(
 
     result->op     = GGML_OP_UNARY;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6110,6 +6378,8 @@ static struct ggml_tensor * ggml_map_custom1_impl(
 
     result->op     = GGML_OP_MAP_CUSTOM1;
     result->src[0] = a;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6156,6 +6426,8 @@ static struct ggml_tensor * ggml_map_custom2_impl(
     result->op     = GGML_OP_MAP_CUSTOM2;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6206,6 +6478,8 @@ static struct ggml_tensor * ggml_map_custom3_impl(
     result->src[0] = a;
     result->src[1] = b;
     result->src[2] = c;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6261,6 +6535,8 @@ struct ggml_tensor * ggml_custom_4d(
         result->src[i] = args[i];
     }
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -6290,6 +6566,8 @@ struct ggml_tensor * ggml_custom_inplace(
         result->src[i + 1] = args[i];
     }
 
+    log_tensor_size_single(result);
+
     return result;
 }
 // ggml_cross_entropy_loss
@@ -6305,6 +6583,8 @@ struct ggml_tensor * ggml_cross_entropy_loss(
     result->op     = GGML_OP_CROSS_ENTROPY_LOSS;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6325,6 +6605,8 @@ struct ggml_tensor * ggml_cross_entropy_loss_back(
     result->src[0] = a;
     result->src[1] = b;
     result->src[2] = c;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6354,6 +6636,8 @@ struct ggml_tensor * ggml_opt_step_adamw(
     result->src[3] = v;
     result->src[4] = adamw_params;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -6375,6 +6659,8 @@ struct ggml_tensor * ggml_opt_step_sgd(
     result->src[0] = a;
     result->src[1] = grad;
     result->src[2] = params;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6410,6 +6696,8 @@ struct ggml_tensor * ggml_solve_tri(
     result->op     = GGML_OP_SOLVE_TRI;
     result->src[0] = a;
     result->src[1] = b;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6468,6 +6756,8 @@ struct ggml_tensor * ggml_gated_delta_net(
     result->src[4] = beta;
     result->src[5] = state;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -6503,6 +6793,8 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6555,6 +6847,8 @@ struct ggml_tensor * ggml_dsv4_hc_comb(
     result->src[1] = scale;
     result->src[2] = base;
 
+    log_tensor_size_single(result);
+
     return result;
 }
 
@@ -6594,6 +6888,8 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
     result->op     = GGML_OP_DSV4_HC_PRE;
     result->src[0] = x;
     result->src[1] = weights;
+
+    log_tensor_size_single(result);
 
     return result;
 }
@@ -6657,6 +6953,8 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[1] = residual;
     result->src[2] = post;
     result->src[3] = comb;
+
+    log_tensor_size_single(result);
 
     return result;
 }

@@ -16,6 +16,11 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#ifndef __EMSCRIPTEN__
+#    include <dawn/dawn_proc.h>
+#    include <dawn/native/DawnNative.h>
+#endif
+
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -4929,6 +4934,12 @@ ggml_backend_reg_t ggml_backend_webgpu_reg() {
     instance_descriptor.nextInChain        = &instanceTogglesDesc;
 #endif
 
+#ifndef __EMSCRIPTEN__
+    // The installed monolithic Dawn build wires up its own proc table.
+    // Building Dawn from source (see ggml-webgpu/CMakeLists.txt) needs this call
+    // before the first WebGPU API use.
+    dawnProcSetProcs(&dawn::native::GetProcs());
+#endif
     wgpu::Instance inst              = wgpu::CreateInstance(&instance_descriptor);
     ctx->webgpu_global_ctx           = webgpu_global_context(new webgpu_global_context_struct());
     ctx->webgpu_global_ctx->instance = std::move(inst);

@@ -14,6 +14,15 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef __EMSCRIPTEN__
+#    include "KernelLoader.h"
+#    include "LibraryClient.h"
+#    include <cstdlib>
+#    include <filesystem>
+#    include <sstream>
+#    include <unistd.h>
+#endif
+
 #define GGML_WEBGPU_F16_SIZE_BYTES                   2
 #define GGML_WEBGPU_F32_SIZE_BYTES                   4
 #define GGML_WEBGPU_I32_SIZE_BYTES                   4
@@ -1226,6 +1235,89 @@ class ggml_webgpu_shader_lib {
     wgpu::Device           device;
     pre_wgsl::Preprocessor preprocessor;
 
+#ifndef __EMSCRIPTEN__
+    // Optional kernel library (webgpu-dynamic-loader) for F32 mul_mat_vec, see LLAMA-INTEGRATION.md
+    std::unique_ptr<kl::KernelContext>    kernel_loader_ctx;
+    std::unique_ptr<kl::BundleDispatcher> mul_mat_vec_f32_dispatcher;
+    uint32_t                              max_wg_per_dim = 0;
+
+    // Returns true and sets pipeline if the kernel library handles this call: F32 x F32, single column, no batching
+    bool get_kernel_library_mul_mat_vec_pipeline(const ggml_webgpu_shader_lib_context & context,
+                                                 webgpu_pipeline &                      pipeline) {
+        const ggml_tensor * src0 = context.src0;
+        const ggml_tensor * src1 = context.src1;
+        const ggml_tensor * dst  = context.dst;
+        if (!mul_mat_vec_f32_dispatcher || !context.supports_subgroups || src0->type != GGML_TYPE_F32 ||
+            src1->type != GGML_TYPE_F32 || dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+            return false;
+        }
+        try {
+            kl::SelectedVariant selected = mul_mat_vec_f32_dispatcher->select({
+                { "m", (double) dst->ne[0]  },
+                { "n", (double) dst->ne[1]  },
+                { "k", (double) src0->ne[0] },
+            });
+            auto outputs_per_wg = selected.parameters.find("outputsPerWg");
+            if (outputs_per_wg == selected.parameters.end() || selected.dispatchX > max_wg_per_dim) {
+                return false;
+            }
+            // only outputs_per_wg is read for mul_mat_vec, to compute the workgroup count
+            auto decisions            = std::make_shared<ggml_webgpu_mul_mat_vec_shader_decisions>();
+            decisions->outputs_per_wg = (uint32_t) outputs_per_wg->second;
+            pipeline                  = { selected.pipeline, selected.variantId, decisions };
+            return true;
+        } catch (const std::exception & e) {
+            GGML_LOG_DEBUG("ggml_webgpu: kernel library dispatch failed, using the built-in shader: %s\n", e.what());
+            return false;
+        }
+    }
+
+    // Loads the kernel library for F32 mul_mat_vec: requested from the library server named in
+    // KL_LIBRARY_SERVER if set, else read from the bundle directory baked in at build time.
+    // On failure the built-in shaders stay in use.
+    void load_kernel_library() {
+        try {
+            wgpu::Adapter     adapter = device.GetAdapter();
+            wgpu::AdapterInfo info;
+            adapter.GetInfo(&info);
+            wgpu::Limits limits;
+            device.GetLimits(&limits);
+            max_wg_per_dim    = limits.maxComputeWorkgroupsPerDimension;
+            kernel_loader_ctx = std::make_unique<kl::KernelContext>(
+                kl::KernelContext::fromDevice(adapter.GetInstance(), device, device.GetQueue(), std::string(info.vendor)));
+            if (const char * server = std::getenv("KL_LIBRARY_SERVER")) {
+                std::vector<std::string> server_cmd;
+                std::istringstream       server_words(server);
+                for (std::string word; server_words >> word;) {
+                    server_cmd.push_back(word);
+                }
+                const char *          work_dir_env = std::getenv("KL_LIBRARY_WORKDIR");
+                std::filesystem::path work_dir =
+                    work_dir_env ? std::filesystem::path(work_dir_env) :
+                                   std::filesystem::temp_directory_path() / ("kl-library-" + std::to_string(getpid()));
+                kl::FileHandoffTransport transport(server_cmd);
+                kl::LibrarySpec          spec{ "GgmlMulMatVecF32", 2 };
+                // demo constraint: only build the library from data measured on NVIDIA GPUs
+                spec.environmentConstraints["vendor"] = { std::string("nvidia") };
+                mul_mat_vec_f32_dispatcher = std::make_unique<kl::BundleDispatcher>(
+                    kl::requestLibrary(*kernel_loader_ctx, transport, spec, work_dir));
+                GGML_LOG_INFO("ggml_webgpu: kernel library GgmlMulMatVecF32 received from library server (%s)\n",
+                              work_dir.c_str());
+            } else {
+                mul_mat_vec_f32_dispatcher = std::make_unique<kl::BundleDispatcher>(
+                    kernel_loader_ctx->loadBundle(KERNEL_LOADER_MUL_MAT_VEC_BUNDLE_DIR));
+                GGML_LOG_INFO("ggml_webgpu: kernel library GgmlMulMatVecF32 loaded from %s\n",
+                              KERNEL_LOADER_MUL_MAT_VEC_BUNDLE_DIR);
+            }
+        } catch (const std::exception & e) {
+            GGML_LOG_ERROR("ggml_webgpu: kernel library failed to load, mul_mat uses the built-in shaders: %s\n",
+                           e.what());
+            kernel_loader_ctx.reset();
+            mul_mat_vec_f32_dispatcher.reset();
+        }
+    }
+#endif
+
     std::unordered_map<int, webgpu_pipeline> sum_rows_pipelines;       // key is fixed, no variants yet
     std::unordered_map<int, webgpu_pipeline> argmax_pipelines;         // key is vec4
     std::unordered_map<int, webgpu_pipeline> argsort_pipelines;        // key is order
@@ -1313,7 +1405,12 @@ class ggml_webgpu_shader_lib {
         upscale_pipelines;
 
   public:
-    ggml_webgpu_shader_lib(wgpu::Device device) { this->device = device; }
+    ggml_webgpu_shader_lib(wgpu::Device device) {
+        this->device = device;
+#ifndef __EMSCRIPTEN__
+        load_kernel_library();
+#endif
+    }
 
     webgpu_pipeline get_sum_rows_pipeline(const ggml_webgpu_shader_lib_context & context) {
         auto it = sum_rows_pipelines.find(1);
@@ -2008,6 +2105,13 @@ class ggml_webgpu_shader_lib {
     }
 
     webgpu_pipeline get_mul_mat_vec_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
+#ifndef __EMSCRIPTEN__
+        // overlapping src0/src1 are bound as one buffer, which the kernel library's shader does not expect
+        webgpu_pipeline kernel_library_pipeline;
+        if (!src_overlap && get_kernel_library_mul_mat_vec_pipeline(context, kernel_library_pipeline)) {
+            return kernel_library_pipeline;
+        }
+#endif
         ggml_webgpu_mul_mat_vec_pipeline_key key = {};
         key.src0_type                            = context.src0->type;
         key.src1_type                            = context.src1->type;
