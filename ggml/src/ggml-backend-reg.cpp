@@ -54,6 +54,10 @@
 #include "ggml-dynamicwebgpu.h"
 #endif
 
+#ifdef GGML_USE_STATICWEBGPU
+#include "ggml-staticwebgpu.h"
+#endif
+
 #ifdef GGML_USE_ZDNN
 #include "ggml-zdnn.h"
 #endif
@@ -143,6 +147,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_DYNAMICWEBGPU
         register_backend(ggml_backend_dynamicwebgpu_reg());
+#endif
+#ifdef GGML_USE_STATICWEBGPU
+        register_backend(ggml_backend_staticwebgpu_reg());
 #endif
 #ifdef GGML_USE_ZDNN
         register_backend(ggml_backend_zdnn_reg());

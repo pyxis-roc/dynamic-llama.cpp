@@ -67,6 +67,7 @@ if(NOT EMSCRIPTEN AND NOT TARGET kernel_loader)
         "${WEBGPU_DYNAMIC_LOADER_DIR}/src/LibraryClient.cpp"
     )
     target_include_directories(kernel_loader PUBLIC "${WEBGPU_DYNAMIC_LOADER_DIR}/src")
+    find_library(UUID_LIBRARY uuid REQUIRED)  # request file names
     target_link_libraries(kernel_loader
         PUBLIC
             webgpu_cpp
@@ -77,6 +78,7 @@ if(NOT EMSCRIPTEN AND NOT TARGET kernel_loader)
             dawn_wgpu_utils
             dawn_internal_config
             nlohmann_json::nlohmann_json
+            ${UUID_LIBRARY}
     )
     target_compile_features(kernel_loader PUBLIC cxx_std_20)
     # ggml-webgpu builds as a shared library under llama.cpp's default
@@ -126,6 +128,8 @@ target_compile_features(ggml-webgpu PRIVATE cxx_std_20)
 
 # Disable C++20 module scanning since emscan-deps fails to find webgpu_cpp.h
 set_target_properties(ggml-webgpu PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+# Keep this backend's inline symbols to itself so two webgpu backends in one process do not share class code
+set_target_properties(ggml-webgpu PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 if(EMSCRIPTEN)
     set(EMDAWNWEBGPU_DIR "" CACHE PATH "Path to emdawnwebgpu_pkg")

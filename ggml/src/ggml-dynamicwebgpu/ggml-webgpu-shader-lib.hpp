@@ -9,16 +9,24 @@
 #include <webgpu/webgpu_cpp.h>
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include <iostream> // ADAM: REMOVE THIS
+
 #ifndef __EMSCRIPTEN__
 #    include "KernelLoader.h"
 #    include "LibraryClient.h"
+#    include <chrono>
 #    include <cstdlib>
+#    include <cstring>
 #    include <filesystem>
+#    include <future>
+#    include <mutex>
 #    include <sstream>
 #    include <unistd.h>
 #endif
@@ -90,6 +98,7 @@ struct ggml_webgpu_shader_lib_context {
     ggml_tensor * src4;
     ggml_tensor * src5;
     ggml_tensor * dst;
+    ggml_tensor * dst_fuse;
 
     uint32_t    max_wg_size;
     size_t      wg_mem_limit_bytes       = 0;
@@ -113,6 +122,11 @@ struct webgpu_pipeline {
 struct ggml_webgpu_generic_shader_decisions {
     uint32_t wg_size = 0;
     bool     inplace = false;
+};
+
+struct ggml_webgpu_get_rows_shader_decisions {
+    uint32_t wg_size    = 0;
+    bool     vectorized = false;
 };
 
 struct ggml_webgpu_binary_shader_decisions {
@@ -139,11 +153,11 @@ struct ggml_webgpu_ssm_conv_shader_decisions {
 };
 
 struct ggml_webgpu_ssm_scan_pipeline_key {
-    int  type;
-    int  d_state;
-    bool xbc_overlap;
-    bool a_overlap;
-    bool ids_overlap;
+    int     type;
+    int     d_state;
+    uint8_t xbc_overlap;
+    bool    a_overlap;
+    bool    ids_overlap;
 
     bool operator==(const ggml_webgpu_ssm_scan_pipeline_key & other) const {
         return type == other.type && d_state == other.d_state && xbc_overlap == other.xbc_overlap &&
@@ -166,7 +180,7 @@ struct ggml_webgpu_ssm_scan_pipeline_key_hash {
 struct ggml_webgpu_ssm_scan_shader_decisions {
     uint32_t wg_size;
     uint32_t tokens_per_tile;
-    bool     xbc_overlap = false;
+    uint8_t  xbc_overlap = 0;
     bool     a_overlap   = false;
     bool     ids_overlap = false;
 };
@@ -182,20 +196,22 @@ struct ggml_webgpu_argsort_shader_lib_context {
 /** Set Rows **/
 
 struct ggml_webgpu_set_rows_pipeline_key {
+    int src0_type;
     int dst_type;
     int vec4;
     int i64_idx;
     int pair_blocks;
 
     bool operator==(const ggml_webgpu_set_rows_pipeline_key & other) const {
-        return dst_type == other.dst_type && vec4 == other.vec4 && i64_idx == other.i64_idx &&
-               pair_blocks == other.pair_blocks;
+        return src0_type == other.src0_type && dst_type == other.dst_type && vec4 == other.vec4 &&
+               i64_idx == other.i64_idx && pair_blocks == other.pair_blocks;
     }
 };
 
 struct ggml_webgpu_set_rows_pipeline_key_hash {
     size_t operator()(const ggml_webgpu_set_rows_pipeline_key & key) const {
         size_t seed = 0;
+        ggml_webgpu_hash_combine(seed, key.src0_type);
         ggml_webgpu_hash_combine(seed, key.dst_type);
         ggml_webgpu_hash_combine(seed, key.vec4);
         ggml_webgpu_hash_combine(seed, key.i64_idx);
@@ -416,12 +432,13 @@ struct ggml_webgpu_im2col_pipeline_key_hash {
 
 /** Gated Delta Net **/
 struct ggml_webgpu_gated_delta_net_pipeline_key {
-    int type;
-    int s_v;
-    int kda;
+    int  type;
+    int  s_v;
+    int  kda;
+    bool fused_cache;
 
     bool operator==(const ggml_webgpu_gated_delta_net_pipeline_key & other) const {
-        return type == other.type && s_v == other.s_v && kda == other.kda;
+        return type == other.type && s_v == other.s_v && kda == other.kda && fused_cache == other.fused_cache;
     }
 };
 
@@ -963,10 +980,11 @@ struct ggml_webgpu_mul_mat_vec_pipeline_key {
     int       vectorized;
     uint32_t  num_cols;
     bool      use_mmvq;
+    bool      src_overlap;
 
     bool operator==(const ggml_webgpu_mul_mat_vec_pipeline_key & other) const {
         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
-               num_cols == other.num_cols && use_mmvq == other.use_mmvq;
+               num_cols == other.num_cols && use_mmvq == other.use_mmvq && src_overlap == other.src_overlap;
     }
 };
 
@@ -978,6 +996,7 @@ struct ggml_webgpu_mul_mat_vec_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.vectorized);
         ggml_webgpu_hash_combine(seed, key.num_cols);
         ggml_webgpu_hash_combine(seed, key.use_mmvq);
+        ggml_webgpu_hash_combine(seed, key.src_overlap);
         return seed;
     }
 };
@@ -986,6 +1005,7 @@ struct ggml_webgpu_mul_mat_vec_shader_decisions {
     uint32_t wg_size;
     uint32_t outputs_per_wg;
     uint32_t vec_size;
+    bool     src_overlap = false;
 };
 
 struct ggml_webgpu_quantize_q8_pipeline_key {
@@ -1007,10 +1027,11 @@ struct ggml_webgpu_mul_mat_pipeline_key {
     ggml_type src1_type;
     int       vectorized;
     int       use_subgroup_matrix;
+    bool      src_overlap;
 
     bool operator==(const ggml_webgpu_mul_mat_pipeline_key & other) const {
         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
-               use_subgroup_matrix == other.use_subgroup_matrix;
+               use_subgroup_matrix == other.use_subgroup_matrix && src_overlap == other.src_overlap;
     }
 };
 
@@ -1021,6 +1042,7 @@ struct ggml_webgpu_mul_mat_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.src1_type);
         ggml_webgpu_hash_combine(seed, key.vectorized);
         ggml_webgpu_hash_combine(seed, key.use_subgroup_matrix);
+        ggml_webgpu_hash_combine(seed, key.src_overlap);
         return seed;
     }
 };
@@ -1043,9 +1065,26 @@ struct ggml_webgpu_mul_mat_shader_decisions {
     uint32_t subgroup_matrix_n;
 
     uint32_t mul_mat_wg_size;
+    bool     src_overlap = false;
 };
 
 /** MUL_MAT_ID **/
+
+struct ggml_webgpu_mul_mat_id_gather_pipeline_key {
+    uint32_t n_experts;
+
+    bool operator==(const ggml_webgpu_mul_mat_id_gather_pipeline_key & other) const {
+        return n_experts == other.n_experts;
+    }
+};
+
+struct ggml_webgpu_mul_mat_id_gather_pipeline_key_hash {
+    size_t operator()(const ggml_webgpu_mul_mat_id_gather_pipeline_key & key) const {
+        size_t seed = 0;
+        ggml_webgpu_hash_combine(seed, key.n_experts);
+        return seed;
+    }
+};
 
 struct ggml_webgpu_mul_mat_id_pipeline_key {
     ggml_type src0_type;
@@ -1175,11 +1214,18 @@ inline bool ggml_webgpu_can_use_mmvq(const ggml_tensor * src0,
             switch (src1->type) {
                 case GGML_TYPE_F32:
                     switch (src0->type) {
+                        case GGML_TYPE_Q1_0:
                         case GGML_TYPE_Q4_0:
                         case GGML_TYPE_Q4_1:
+                        case GGML_TYPE_Q5_0:
+                        case GGML_TYPE_Q5_1:
                         case GGML_TYPE_Q8_0:
+                        case GGML_TYPE_MXFP4:
                         case GGML_TYPE_Q2_K:
+                        case GGML_TYPE_Q3_K:
                         case GGML_TYPE_Q4_K:
+                        case GGML_TYPE_Q5_K:
+                        case GGML_TYPE_Q6_K:
                             return src0->ne[0] % 4 == 0;
                         default:
                             break;
@@ -1193,40 +1239,129 @@ inline bool ggml_webgpu_can_use_mmvq(const ggml_tensor * src0,
     return false;
 }
 
+#ifndef __EMSCRIPTEN__
+// Starts fetching a library from the server in the background (the server does not touch the GPU) and returns the
+// directory of the bundle once it has arrived. One fetch per library for the whole process, so every backend instance
+// shares it and the instances do not write to the same work folder at once.
+static std::shared_future<std::filesystem::path> ggml_webgpu_fetch_kernel_library(
+    const std::string &     symbol,
+    uint32_t                portfolio_size,
+    const kl::Constraints & variant_constraints) {
+    static std::mutex                                                          mutex;
+    static std::map<std::string, std::shared_future<std::filesystem::path>> fetches;
+
+    std::lock_guard<std::mutex> lock(mutex);
+    auto                        it = fetches.find(symbol);
+    if (it != fetches.end()) {
+        return it->second;
+    }
+    std::vector<std::string> server_cmd;
+    std::istringstream       server_words(std::getenv("KL_LIBRARY_SERVER"));
+    for (std::string word; server_words >> word;) {
+        server_cmd.push_back(word);
+    }
+    const char *          work_dir_env = std::getenv("KL_LIBRARY_WORKDIR");
+    std::filesystem::path work_dir =
+        work_dir_env ? std::filesystem::path(work_dir_env) :
+                       std::filesystem::temp_directory_path() / ("kl-library-" + std::to_string(getpid()));
+    work_dir /= symbol;
+
+    kl::LibrarySpec spec{ symbol, portfolio_size };
+    // demo constraint: only build the library from data measured on NVIDIA GPUs
+    spec.environmentConstraints["vendor"] = { std::string("nvidia") };
+    spec.variantConstraints               = variant_constraints;
+
+    std::shared_future<std::filesystem::path> fetch =
+        std::async(std::launch::async, [server_cmd, spec, work_dir]() {
+            kl::FileHandoffTransport transport(server_cmd);
+            return transport.fetch(spec.toJson(), work_dir);
+        }).share();
+    fetches.emplace(symbol, fetch);
+    return fetch;
+}
+#endif
+
 class ggml_webgpu_shader_lib {
     wgpu::Device           device;
     pre_wgsl::Preprocessor preprocessor;
 
 #ifndef __EMSCRIPTEN__
-    // Optional kernel library (webgpu-dynamic-loader) for F32 mul_mat_vec, see LLAMA-INTEGRATION.md
-    std::unique_ptr<kl::KernelContext>    kernel_loader_ctx;
-    std::unique_ptr<kl::BundleDispatcher> mul_mat_vec_f32_dispatcher;
-    uint32_t                              max_wg_per_dim = 0;
+    // A library requested from the server. It is usable once its bundle has arrived and been loaded on this device;
+    // until then llama.cpp's built-in shaders run.
+    struct kernel_library {
+        std::string                               symbol;
+        std::shared_future<std::filesystem::path> bundle;  // valid until the bundle has been loaded or has failed
+        std::unique_ptr<kl::BundleDispatcher>     dispatcher;
+    };
 
-    // Returns true and sets pipeline if the kernel library handles this call: F32 x F32, single column, no batching
+    std::unique_ptr<kl::KernelContext> kernel_loader_ctx;
+    kernel_library                     mul_mat_vec_f16_library;
+    kernel_library                     mul_mat_f16_library;
+
+    // The library's dispatcher, or nullptr while its bundle has not arrived (or failed to load). With block set,
+    // waits for the bundle.
+    kl::BundleDispatcher * get_kernel_library(kernel_library & library, bool block = false) {
+        if (library.dispatcher || !library.bundle.valid()) {
+            return library.dispatcher.get();
+        }
+        if (!block && library.bundle.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            return nullptr;
+        }
+        // loaded or failed, either way not tried again
+        const std::shared_future<std::filesystem::path> bundle = std::move(library.bundle);
+        try {
+            const std::filesystem::path dir = bundle.get();
+            library.dispatcher = std::make_unique<kl::BundleDispatcher>(kernel_loader_ctx->loadBundle(dir.string()));
+            GGML_LOG_INFO("ggml_webgpu: kernel library %s received from library server (%s)\n",
+                          library.symbol.c_str(), dir.parent_path().parent_path().c_str());
+        } catch (const std::exception & e) {
+            GGML_LOG_ERROR("ggml_webgpu: kernel library %s failed to load, the built-in shaders stay in use: %s\n",
+                           library.symbol.c_str(), e.what());
+        }
+        return library.dispatcher.get();
+    }
+
+    // cache by shape
+    std::map<std::array<int64_t, 3>, webgpu_pipeline> mul_mat_vec_f16_pipelines;
+    std::map<std::array<int64_t, 3>, webgpu_pipeline> mul_mat_f16_pipelines;
+
     bool get_kernel_library_mul_mat_vec_pipeline(const ggml_webgpu_shader_lib_context & context,
                                                  webgpu_pipeline &                      pipeline) {
         const ggml_tensor * src0 = context.src0;
         const ggml_tensor * src1 = context.src1;
         const ggml_tensor * dst  = context.dst;
-        if (!mul_mat_vec_f32_dispatcher || !context.supports_subgroups || src0->type != GGML_TYPE_F32 ||
-            src1->type != GGML_TYPE_F32 || dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+
+        if (!context.supports_subgroups || src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 ||
+            dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 || src0->ne[0] % 4 != 0) {
             return false;
         }
+        const std::array<int64_t, 3> shape  = { dst->ne[0], dst->ne[1], src0->ne[0] };
+        auto                         cached = mul_mat_vec_f16_pipelines.find(shape);
+        if (cached != mul_mat_vec_f16_pipelines.end()) {
+            pipeline = cached->second;
+            return true;
+        }
+        kl::BundleDispatcher * dispatcher = get_kernel_library(mul_mat_vec_f16_library);
+        if (!dispatcher) {
+            return false;  // not arrived yet: the built-in shader runs this call
+        }
         try {
-            kl::SelectedVariant selected = mul_mat_vec_f32_dispatcher->select({
+            kl::SelectedVariant selected = dispatcher->select({
                 { "m", (double) dst->ne[0]  },
                 { "n", (double) dst->ne[1]  },
                 { "k", (double) src0->ne[0] },
             });
+            auto wg_size        = selected.parameters.find("wgSize");
             auto outputs_per_wg = selected.parameters.find("outputsPerWg");
-            if (outputs_per_wg == selected.parameters.end() || selected.dispatchX > max_wg_per_dim) {
+            if (wg_size == selected.parameters.end() || outputs_per_wg == selected.parameters.end()) {
                 return false;
             }
-            // only outputs_per_wg is read for mul_mat_vec, to compute the workgroup count
             auto decisions            = std::make_shared<ggml_webgpu_mul_mat_vec_shader_decisions>();
+            decisions->wg_size        = (uint32_t) wg_size->second;
             decisions->outputs_per_wg = (uint32_t) outputs_per_wg->second;
+            decisions->vec_size       = 4;
             pipeline                  = { selected.pipeline, selected.variantId, decisions };
+            mul_mat_vec_f16_pipelines.emplace(shape, pipeline);
             return true;
         } catch (const std::exception & e) {
             GGML_LOG_DEBUG("ggml_webgpu: kernel library dispatch failed, using the built-in shader: %s\n", e.what());
@@ -1234,54 +1369,93 @@ class ggml_webgpu_shader_lib {
         }
     }
 
-    // Loads the kernel library for F32 mul_mat_vec: requested from the library server named in
-    // KL_LIBRARY_SERVER if set, else read from the bundle directory baked in at build time.
-    // On failure the built-in shaders stay in use.
-    void load_kernel_library() {
+    bool get_kernel_library_mul_mat_pipeline(const ggml_webgpu_shader_lib_context & context,
+                                             webgpu_pipeline &                      pipeline) {
+        const ggml_tensor * src0 = context.src0;
+        const ggml_tensor * src1 = context.src1;
+        const ggml_tensor * dst  = context.dst;
+        if (context.supports_subgroup_matrix || src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 ||
+            dst->ne[2] != 1 || dst->ne[3] != 1 || src0->ne[0] % 4 != 0 || dst->ne[0] % 4 != 0) {
+            return false;
+        }
+        const std::array<int64_t, 3> shape  = { dst->ne[0], dst->ne[1], src0->ne[0] };
+        auto                         cached = mul_mat_f16_pipelines.find(shape);
+        if (cached != mul_mat_f16_pipelines.end()) {
+            pipeline = cached->second;
+            return true;
+        }
+        kl::BundleDispatcher * dispatcher = get_kernel_library(mul_mat_f16_library);
+        if (!dispatcher) {
+            return false;  // not arrived yet: the built-in shader runs this call
+        }
+        try {
+            kl::SelectedVariant selected = dispatcher->select({
+                { "m", (double) dst->ne[0]  },
+                { "n", (double) dst->ne[1]  },
+                { "k", (double) src0->ne[0] },
+            });
+            const char * names[]   = { "tileM", "tileN", "tileK", "wgX", "wgY" };
+            double       values[5] = {};
+            for (int i = 0; i < 5; i++) {
+                auto it = selected.parameters.find(names[i]);
+                if (it == selected.parameters.end()) {
+                    return false;
+                }
+                values[i] = it->second;
+            }
+            // only the fields the register-tiled path reads, to compute the workgroup count
+            auto decisions                 = std::make_shared<ggml_webgpu_mul_mat_shader_decisions>();
+            decisions->tile_m              = (uint32_t) values[0];
+            decisions->tile_n              = (uint32_t) values[1];
+            decisions->tile_k              = (uint32_t) values[2];
+            decisions->wg_size_m           = (uint32_t) values[3];
+            decisions->wg_size_n           = (uint32_t) values[4];
+            decisions->wg_size             = decisions->wg_size_m * decisions->wg_size_n;
+            decisions->use_subgroup_matrix = 0;
+            pipeline                       = { selected.pipeline, selected.variantId, decisions };
+            mul_mat_f16_pipelines.emplace(shape, pipeline);
+            return true;
+        } catch (const std::exception & e) {
+            GGML_LOG_DEBUG("ggml_webgpu: kernel library dispatch failed, using the built-in shader: %s\n", e.what());
+            return false;
+        }
+    }
+
+    // Starts fetching both libraries in the background. They are picked up by the first mat-mul calls after they
+    // arrive. KL_LIBRARY_WAIT=1 waits for them here instead.
+    void load_kernel_libraries() {
+        if (!std::getenv("KL_LIBRARY_SERVER")) {
+            return;
+        }
         try {
             wgpu::Adapter     adapter = device.GetAdapter();
             wgpu::AdapterInfo info;
             adapter.GetInfo(&info);
-            wgpu::Limits limits;
-            device.GetLimits(&limits);
-            max_wg_per_dim    = limits.maxComputeWorkgroupsPerDimension;
             kernel_loader_ctx = std::make_unique<kl::KernelContext>(
                 kl::KernelContext::fromDevice(adapter.GetInstance(), device, device.GetQueue(), std::string(info.vendor)));
-            if (const char * server = std::getenv("KL_LIBRARY_SERVER")) {
-                std::vector<std::string> server_cmd;
-                std::istringstream       server_words(server);
-                for (std::string word; server_words >> word;) {
-                    server_cmd.push_back(word);
-                }
-                const char *          work_dir_env = std::getenv("KL_LIBRARY_WORKDIR");
-                std::filesystem::path work_dir =
-                    work_dir_env ? std::filesystem::path(work_dir_env) :
-                                   std::filesystem::temp_directory_path() / ("kl-library-" + std::to_string(getpid()));
-                kl::FileHandoffTransport transport(server_cmd);
-                kl::LibrarySpec          spec{ "GgmlMulMatVecF32", 2 };
-
-                spec.environmentConstraints["vendor"] = { std::string("nvidia") };
-
-                mul_mat_vec_f32_dispatcher = std::make_unique<kl::BundleDispatcher>(
-                    kl::requestLibrary(*kernel_loader_ctx, transport, spec, work_dir));
-                GGML_LOG_INFO("ggml_webgpu: kernel library GgmlMulMatVecF32 received from library server (%s)\n",
-                              work_dir.c_str());
-            } else {
-                mul_mat_vec_f32_dispatcher = std::make_unique<kl::BundleDispatcher>(
-                    kernel_loader_ctx->loadBundle(KERNEL_LOADER_MUL_MAT_VEC_BUNDLE_DIR));
-                GGML_LOG_INFO("ggml_webgpu: kernel library GgmlMulMatVecF32 loaded from %s\n",
-                              KERNEL_LOADER_MUL_MAT_VEC_BUNDLE_DIR);
-            }
         } catch (const std::exception & e) {
-            GGML_LOG_ERROR("ggml_webgpu: kernel library failed to load, mul_mat uses the built-in shaders: %s\n",
-                           e.what());
-            kernel_loader_ctx.reset();
-            mul_mat_vec_f32_dispatcher.reset();
+            GGML_LOG_ERROR("ggml_webgpu: kernel loader failed to start: %s\n", e.what());
+            return;
+        }
+        mul_mat_vec_f16_library.symbol = "GgmlMulMatVecF16";
+        mul_mat_vec_f16_library.bundle = ggml_webgpu_fetch_kernel_library(
+            mul_mat_vec_f16_library.symbol, 2,
+            { { "subgroupReduce", { int64_t(1) } }, { "wgSize", { int64_t(32), int64_t(64), int64_t(128), int64_t(256) } } });
+        mul_mat_f16_library.symbol = "GgmlMulMatF16";
+        mul_mat_f16_library.bundle = ggml_webgpu_fetch_kernel_library(
+            mul_mat_f16_library.symbol, 4,
+            { { "wgX", { int64_t(2), int64_t(4), int64_t(8), int64_t(16) } },
+              { "wgY", { int64_t(2), int64_t(4), int64_t(8), int64_t(16) } } });
+
+        const char * wait = std::getenv("KL_LIBRARY_WAIT");
+        if (wait && std::strcmp(wait, "0") != 0) {
+            get_kernel_library(mul_mat_vec_f16_library, true);
+            get_kernel_library(mul_mat_f16_library, true);
         }
     }
 #endif
 
-    std::unordered_map<int, webgpu_pipeline> sum_rows_pipelines;       // key is fixed, no variants yet
+    std::unordered_map<int, webgpu_pipeline> sum_rows_pipelines;      // key is fixed, no variants yet
     std::unordered_map<int, webgpu_pipeline> argmax_pipelines;         // key is vec4
     std::unordered_map<int, webgpu_pipeline> argsort_pipelines;        // key is order
     std::unordered_map<int, webgpu_pipeline> argsort_merge_pipelines;  // key is order
@@ -1334,12 +1508,15 @@ class ggml_webgpu_shader_lib {
     std::unordered_map<ggml_webgpu_mul_mat_pipeline_key, webgpu_pipeline, ggml_webgpu_mul_mat_pipeline_key_hash>
         mul_mat_fast_pipelines;  // fast mat-mat (reg-tile or subgroup)
     std::unordered_map<ggml_webgpu_quantize_q8_pipeline_key, webgpu_pipeline, ggml_webgpu_quantize_q8_pipeline_key_hash>
-                                             quantize_q8_pipelines;
-    std::unordered_map<int, webgpu_pipeline> mul_mat_id_gather_pipelines;  // key is fixed
+        quantize_q8_pipelines;
+    std::unordered_map<ggml_webgpu_mul_mat_id_gather_pipeline_key,
+                       webgpu_pipeline,
+                       ggml_webgpu_mul_mat_id_gather_pipeline_key_hash>
+        mul_mat_id_gather_pipelines;  // n_experts
     std::unordered_map<ggml_webgpu_mul_mat_id_pipeline_key, webgpu_pipeline, ggml_webgpu_mul_mat_id_pipeline_key_hash>
-        mul_mat_id_pipelines;                                              // src0_type/src1_type
+        mul_mat_id_pipelines;         // src0_type/src1_type
     std::unordered_map<ggml_webgpu_mul_mat_id_pipeline_key, webgpu_pipeline, ggml_webgpu_mul_mat_id_pipeline_key_hash>
-        mul_mat_id_vec_pipelines;                                          // src0_type/src1_type
+        mul_mat_id_vec_pipelines;     // src0_type/src1_type
 
     std::unordered_map<ggml_webgpu_set_rows_pipeline_key, webgpu_pipeline, ggml_webgpu_set_rows_pipeline_key_hash>
         set_rows_pipelines;
@@ -1368,7 +1545,7 @@ class ggml_webgpu_shader_lib {
     ggml_webgpu_shader_lib(wgpu::Device device) {
         this->device = device;
 #ifndef __EMSCRIPTEN__
-        load_kernel_library();
+        load_kernel_libraries();
 #endif
     }
 
@@ -1472,9 +1649,10 @@ class ggml_webgpu_shader_lib {
     webgpu_pipeline get_set_rows_pipeline(const ggml_webgpu_shader_lib_context & context) {
         const bool                        quantized = ggml_is_quantized(context.dst->type);
         ggml_webgpu_set_rows_pipeline_key key       = {};
+        key.src0_type                               = context.src0->type;
         key.dst_type                                = context.dst->type;
-        key.vec4 =
-            (context.dst->type == GGML_TYPE_F32 || context.dst->type == GGML_TYPE_F16) && context.src0->ne[0] % 4 == 0;
+        key.vec4        = (context.dst->type == GGML_TYPE_F32 || context.dst->type == GGML_TYPE_F16) &&
+                          context.src0->type == GGML_TYPE_F32 && context.src0->ne[0] % 4 == 0;
         key.i64_idx     = context.src1->type == GGML_TYPE_I64;
         key.pair_blocks = quantized && ((context.src0->ne[0] / ggml_blck_size(context.dst->type)) % 2 == 0);
 
@@ -1505,6 +1683,11 @@ class ggml_webgpu_shader_lib {
                 break;
             default:
                 GGML_ABORT("Unsupported dst type for set_rows shader");
+        }
+
+        if (context.src0->type == GGML_TYPE_F16) {
+            defines.push_back("TYPE_F16");
+            variant += "_src0_f16";
         }
 
         if (key.vec4) {
@@ -1643,8 +1826,8 @@ class ggml_webgpu_shader_lib {
         return argsort_merge_pipelines[order];
     }
 
-    webgpu_pipeline get_get_rows_pipeline(const ggml_webgpu_shader_lib_context & context) {
-        const bool vectorized                 = context.src0->type == GGML_TYPE_F32 && context.dst->ne[0] % 4 == 0;
+    webgpu_pipeline get_get_rows_pipeline(const ggml_webgpu_shader_lib_context & context, bool vec4_aligned) {
+        const bool vectorized = context.src0->type == GGML_TYPE_F32 && context.dst->ne[0] % 4 == 0 && vec4_aligned;
         ggml_webgpu_get_rows_pipeline_key key = {};
         key.src_type                          = context.src0->type;
         key.vectorized                        = (int) vectorized;
@@ -1692,6 +1875,13 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("BLOCK_SIZE=1u");
                 variant += "_i32";
                 break;
+            case GGML_TYPE_BF16:
+                defines.push_back("BF16");
+                defines.push_back("SRC_TYPE=u32");
+                defines.push_back("DST_TYPE=f32");
+                defines.push_back("BLOCK_SIZE=1u");
+                variant += "_bf16";
+                break;
             default:
                 {
                     std::string type_upper = type_str;
@@ -1699,6 +1889,7 @@ class ggml_webgpu_shader_lib {
 
                     switch (key.src_type) {
                         case GGML_TYPE_Q1_0:
+                        case GGML_TYPE_Q2_0:
                         case GGML_TYPE_Q4_0:
                         case GGML_TYPE_Q5_0:
                         case GGML_TYPE_Q8_0:
@@ -1743,7 +1934,7 @@ class ggml_webgpu_shader_lib {
                     } else if ((key.src_type >= GGML_TYPE_Q4_0 && key.src_type <= GGML_TYPE_Q8_1) ||
                                key.src_type == GGML_TYPE_IQ4_NL || key.src_type == GGML_TYPE_MXFP4) {
                         defines.push_back("BLOCK_SIZE=32u");
-                    } else if (key.src_type == GGML_TYPE_NVFP4) {
+                    } else if (key.src_type == GGML_TYPE_Q2_0 || key.src_type == GGML_TYPE_NVFP4) {
                         defines.push_back("BLOCK_SIZE=64u");
                     } else if (key.src_type >= GGML_TYPE_Q2_K) {
                         defines.push_back("BLOCK_SIZE=256u");
@@ -1761,8 +1952,9 @@ class ggml_webgpu_shader_lib {
         defines.push_back("WG_SIZE=" + std::to_string(context.max_wg_size));
 
         auto processed           = preprocessor.preprocess(wgsl_get_rows, defines);
-        auto decisions           = std::make_shared<ggml_webgpu_generic_shader_decisions>();
+        auto decisions           = std::make_shared<ggml_webgpu_get_rows_shader_decisions>();
         decisions->wg_size       = context.max_wg_size;
+        decisions->vectorized    = vectorized;
         webgpu_pipeline pipeline = ggml_webgpu_create_pipeline(device, processed, variant);
         pipeline.context         = decisions;
         get_rows_pipelines[key]  = pipeline;
@@ -1881,16 +2073,11 @@ class ggml_webgpu_shader_lib {
         return ssm_conv_pipelines[key];
     }
 
-    webgpu_pipeline get_ssm_scan_pipeline(const ggml_webgpu_shader_lib_context & context,
-                                          bool                                   xbc_overlap,
-                                          bool                                   a_overlap,
-                                          bool                                   ids_overlap) {
+    webgpu_pipeline get_ssm_scan_pipeline(const ggml_webgpu_shader_lib_context & context, uint8_t xbc_overlap) {
         ggml_webgpu_ssm_scan_pipeline_key key = {};
         key.type                              = context.dst->type;
         key.d_state                           = (int) context.src0->ne[0];
         key.xbc_overlap                       = xbc_overlap;
-        key.a_overlap                         = a_overlap;
-        key.ids_overlap                       = ids_overlap;
 
         auto it = ssm_scan_pipelines.find(key);
         if (it != ssm_scan_pipelines.end()) {
@@ -1922,15 +2109,17 @@ class ggml_webgpu_shader_lib {
             variant += "_wg_reduce";
         }
 
-        if (key.xbc_overlap) {
+        if (key.xbc_overlap == 0b110) {  // x/B
+            defines.push_back("XB_OVERLAP");
+            variant += "_xb_overlap";
+        } else if (key.xbc_overlap == 0b011) {  // B/C
+            defines.push_back("BC_OVERLAP");
+            variant += "_bc_overlap";
+        } else if (key.xbc_overlap == 0b111) {  // x/B/C
             defines.push_back("XBC_OVERLAP");
+            variant += "_xbc_overlap";
         }
-        if (key.a_overlap) {
-            defines.push_back("A_OVERLAP");
-        }
-        if (key.ids_overlap) {
-            defines.push_back("IDS_OVERLAP");
-        }
+
         variant += "_d" + std::to_string(key.d_state);
 
         auto processed             = preprocessor.preprocess(wgsl_ssm_scan, defines);
@@ -1938,8 +2127,6 @@ class ggml_webgpu_shader_lib {
         decisions->wg_size         = wg_size;
         decisions->tokens_per_tile = tokens_per_tile;
         decisions->xbc_overlap     = key.xbc_overlap;
-        decisions->a_overlap       = key.a_overlap;
-        decisions->ids_overlap     = key.ids_overlap;
         webgpu_pipeline pipeline   = ggml_webgpu_create_pipeline(device, processed, variant);
         pipeline.context           = decisions;
         ssm_scan_pipelines[key]    = pipeline;
@@ -1951,6 +2138,7 @@ class ggml_webgpu_shader_lib {
         key.type                                     = context.dst->type;
         key.s_v                                      = (int) context.src2->ne[0];
         key.kda                                      = context.src3->ne[0] == context.src2->ne[0];
+        key.fused_cache                              = context.dst_fuse != nullptr;
 
         auto it = gated_delta_net_pipelines.find(key);
         if (it != gated_delta_net_pipelines.end()) {
@@ -1971,6 +2159,11 @@ class ggml_webgpu_shader_lib {
         if (key.kda) {
             defines.push_back("KDA");
             variant += "_kda";
+        }
+
+        if (key.fused_cache) {
+            defines.push_back("FUSED_CACHE");
+            variant += "_fused_cache";
         }
 
         defines.push_back("S_V=" + std::to_string(key.s_v) + "u");
@@ -2048,10 +2241,11 @@ class ggml_webgpu_shader_lib {
         return quantize_q8_pipelines[key];
     }
 
-    webgpu_pipeline get_mul_mat_vec_pipeline(const ggml_webgpu_shader_lib_context & context) {
+    webgpu_pipeline get_mul_mat_vec_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
 #ifndef __EMSCRIPTEN__
+        // overlapping src0/src1 are bound as one buffer, which the kernel library's shaders do not expect
         webgpu_pipeline kernel_library_pipeline;
-        if (get_kernel_library_mul_mat_vec_pipeline(context, kernel_library_pipeline)) {
+        if (!src_overlap && get_kernel_library_mul_mat_vec_pipeline(context, kernel_library_pipeline)) {
             return kernel_library_pipeline;
         }
 #endif
@@ -2065,6 +2259,7 @@ class ggml_webgpu_shader_lib {
         key.num_cols   = context.dst->ne[1];
         key.use_mmvq =
             ggml_webgpu_can_use_mmvq(context.src0, context.src1, context.supports_dot_product, context.vendor);
+        key.src_overlap = src_overlap;
 
         auto it = mul_mat_vec_pipelines.find(key);
         if (it != mul_mat_vec_pipelines.end()) {
@@ -2080,12 +2275,20 @@ class ggml_webgpu_shader_lib {
             case GGML_TYPE_F32:
                 defines.push_back("SRC0_INNER_TYPE=f32");
                 defines.push_back("MUL_ACC_FLOAT");
+                defines.push_back("TYPE_F32");
                 variant += "_f32";
                 break;
             case GGML_TYPE_F16:
                 defines.push_back("SRC0_INNER_TYPE=f16");
                 defines.push_back("MUL_ACC_FLOAT");
+                defines.push_back("TYPE_F16");
                 variant += "_f16";
+                break;
+            case GGML_TYPE_BF16:
+                defines.push_back("SRC0_INNER_TYPE=u32");
+                defines.push_back("MUL_ACC_FLOAT");
+                defines.push_back("TYPE_BF16");
+                variant += "_bf16";
                 break;
             default:
                 {
@@ -2101,17 +2304,23 @@ class ggml_webgpu_shader_lib {
                     defines.push_back("U32_DEQUANT_HELPERS");
                     defines.push_back("SRC0_INNER_TYPE=u32");
                     switch (context.src0->type) {
-                        case GGML_TYPE_Q8_0:
                         case GGML_TYPE_Q4_0:
                         case GGML_TYPE_Q4_1:
+                        case GGML_TYPE_Q5_0:
+                        case GGML_TYPE_Q5_1:
+                        case GGML_TYPE_Q8_0:
                             if (key.use_mmvq) {
-                                defines.push_back("LEGACY_QUANTS");
+                                defines.push_back("LEGACY_QUANTS_HANDLING");
                             }
                             break;
+                        case GGML_TYPE_Q1_0:
                         case GGML_TYPE_Q2_K:
+                        case GGML_TYPE_Q3_K:
                         case GGML_TYPE_Q4_K:
+                        case GGML_TYPE_Q5_K:
+                        case GGML_TYPE_Q6_K:
                             if (key.use_mmvq) {
-                                defines.push_back("K_QUANTS");
+                                defines.push_back("K_QUANTS_HANDLING");
                             }
                             break;
                         case GGML_TYPE_IQ1_S:
@@ -2129,6 +2338,11 @@ class ggml_webgpu_shader_lib {
                             defines.push_back(type_upper + "_TABLES");
                             break;
                         case GGML_TYPE_MXFP4:
+                            defines.push_back(type_upper + "_LUT");
+                            if (key.use_mmvq) {
+                                defines.push_back("LEGACY_QUANTS_HANDLING");
+                            }
+                            break;
                         case GGML_TYPE_NVFP4:
                             defines.push_back(type_upper + "_LUT");
                             break;
@@ -2172,6 +2386,11 @@ class ggml_webgpu_shader_lib {
             defines.push_back("Q8_1_T");
         }
 
+        if (key.src_overlap) {
+            defines.push_back("SRC_OVERLAP");
+            variant += "_src_overlap";
+        }
+
         defines.push_back(std::string("WG_SIZE=") + std::to_string(wg_size));
         defines.push_back(std::string("OUTPUTS_PER_WG=") + std::to_string(outputs_per_wg));
         defines.push_back(context.supports_subgroups ? "USE_SUBGROUP_REDUCTION" : "USE_WORKGROUP_REDUCTION");
@@ -2193,7 +2412,14 @@ class ggml_webgpu_shader_lib {
         return mul_mat_vec_pipelines[key];
     }
 
-    webgpu_pipeline get_mul_mat_fast_pipeline(const ggml_webgpu_shader_lib_context & context) {
+    webgpu_pipeline get_mul_mat_fast_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
+#ifndef __EMSCRIPTEN__
+        // overlapping src0/src1 are bound as one buffer, which the kernel library's shaders do not expect
+        webgpu_pipeline kernel_library_pipeline;
+        if (!src_overlap && get_kernel_library_mul_mat_pipeline(context, kernel_library_pipeline)) {
+            return kernel_library_pipeline;
+        }
+#endif
         ggml_webgpu_mul_mat_pipeline_key key = {};
         key.src0_type                        = context.src0->type;
         key.src1_type                        = context.src1->type;
@@ -2202,6 +2428,7 @@ class ggml_webgpu_shader_lib {
                                       1 :
                                       0;
         key.use_subgroup_matrix = context.supports_subgroup_matrix;
+        key.src_overlap         = src_overlap;
 
         auto it = mul_mat_fast_pipelines.find(key);
         if (it != mul_mat_fast_pipelines.end()) {
@@ -2231,7 +2458,7 @@ class ggml_webgpu_shader_lib {
         switch (context.src0->type) {
             case GGML_TYPE_F32:
                 defines.push_back("SRC0_INNER_TYPE=f32");
-                defines.push_back("FLOAT");
+                defines.push_back("TYPE_F32");
                 defines.push_back("MUL_ACC_FLOAT");
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
@@ -2239,11 +2466,19 @@ class ggml_webgpu_shader_lib {
                 break;
             case GGML_TYPE_F16:
                 defines.push_back("SRC0_INNER_TYPE=f16");
-                defines.push_back("FLOAT");
+                defines.push_back("TYPE_F16");
                 defines.push_back("MUL_ACC_FLOAT");
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
                 variant += "_f16";
+                break;
+            case GGML_TYPE_BF16:
+                defines.push_back("SRC0_INNER_TYPE=u32");
+                defines.push_back("TYPE_BF16");
+                defines.push_back("MUL_ACC_FLOAT");
+                defines.push_back("INIT_SRC0_SHMEM_FLOAT");
+                defines.push_back("INIT_SRC1_SHMEM_FLOAT");
+                variant += "_bf16";
                 break;
             default:
                 {
@@ -2320,6 +2555,11 @@ class ggml_webgpu_shader_lib {
             variant += "_vectorized";
         }
 
+        if (key.src_overlap) {
+            defines.push_back("SRC_OVERLAP");
+            variant += "_src_overlap";
+        }
+
         if (!key.use_subgroup_matrix) {
             defines.push_back("WORKGROUP_SIZE_M=" + std::to_string(WEBGPU_MUL_MAT_WG_SIZE_M) + "u");
             defines.push_back("WORKGROUP_SIZE_N=" + std::to_string(WEBGPU_MUL_MAT_WG_SIZE_N) + "u");
@@ -2353,20 +2593,26 @@ class ggml_webgpu_shader_lib {
     }
 
     webgpu_pipeline get_mul_mat_id_gather_pipeline(const ggml_webgpu_shader_lib_context & context) {
-        auto it = mul_mat_id_gather_pipelines.find(1);
+        ggml_webgpu_mul_mat_id_gather_pipeline_key key = {};
+        key.n_experts                                  = (uint32_t) context.src0->ne[2];
+
+        auto it = mul_mat_id_gather_pipelines.find(key);
         if (it != mul_mat_id_gather_pipelines.end()) {
             return it->second;
         }
         std::vector<std::string> defines;
-        defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
+        defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size) + "u");
+        defines.push_back(std::string("N_EXPERT=") + std::to_string(key.n_experts) + "u");
+        defines.push_back(std::string("TILE_N_SLOTS=") +
+                          std::to_string(WEBGPU_MUL_MAT_TILE_N * WEBGPU_MUL_MAT_WG_SIZE_N) + "u");
 
         auto processed     = preprocessor.preprocess(wgsl_mul_mat_id_gather, defines);
         auto decisions     = std::make_shared<ggml_webgpu_generic_shader_decisions>();
         decisions->wg_size = context.max_wg_size;
 
-        webgpu_pipeline pipeline       = ggml_webgpu_create_pipeline(device, processed, "mul_mat_id_gather");
-        pipeline.context               = decisions;
-        mul_mat_id_gather_pipelines[1] = pipeline;
+        webgpu_pipeline pipeline         = ggml_webgpu_create_pipeline(device, processed, "mul_mat_id_gather");
+        pipeline.context                 = decisions;
+        mul_mat_id_gather_pipelines[key] = pipeline;
         return pipeline;
     }
 
@@ -2410,13 +2656,22 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("SRC0_INNER_TYPE=f32");
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
+                defines.push_back("TYPE_F32");
                 variant += "_f32";
                 break;
             case GGML_TYPE_F16:
                 defines.push_back("SRC0_INNER_TYPE=f16");
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
+                defines.push_back("TYPE_F16");
                 variant += "_f16";
+                break;
+            case GGML_TYPE_BF16:
+                defines.push_back("SRC0_INNER_TYPE=u32");
+                defines.push_back("INIT_SRC0_SHMEM_FLOAT");
+                defines.push_back("INIT_SRC1_SHMEM_FLOAT");
+                defines.push_back("TYPE_BF16");
+                variant += "_bf16";
                 break;
             default:
                 {
@@ -2530,12 +2785,20 @@ class ggml_webgpu_shader_lib {
             case GGML_TYPE_F32:
                 defines.push_back("SRC0_INNER_TYPE=f32");
                 defines.push_back("MUL_ACC_FLOAT");
+                defines.push_back("TYPE_F32");
                 variant += "_f32";
                 break;
             case GGML_TYPE_F16:
                 defines.push_back("SRC0_INNER_TYPE=f16");
                 defines.push_back("MUL_ACC_FLOAT");
+                defines.push_back("TYPE_F16");
                 variant += "_f16";
+                break;
+            case GGML_TYPE_BF16:
+                defines.push_back("SRC0_INNER_TYPE=u32");
+                defines.push_back("MUL_ACC_FLOAT");
+                defines.push_back("TYPE_BF16");
+                variant += "_bf16";
                 break;
             default:
                 {
@@ -3186,6 +3449,10 @@ class ggml_webgpu_shader_lib {
             case GGML_GLU_OP_GEGLU_QUICK:
                 defines.push_back("OP_GEGLU_QUICK");
                 variant += "_geglu_quick";
+                break;
+            case GGML_GLU_OP_SWIGLU_CLAMP:
+                defines.push_back("OP_SWIGLU_CLAMP");
+                variant += "_swiglu_clamp";
                 break;
             default:
                 GGML_ABORT("Unsupported GLU op");

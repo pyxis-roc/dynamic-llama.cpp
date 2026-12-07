@@ -4786,6 +4786,7 @@ struct ggml_tensor * ggml_rope_set_offset(
     GGML_ASSERT(mode != GGML_ROPE_TYPE_VISION);
 
     ggml_set_op_params_i32(a, 15, n_offs);
+    log_tensor_size_single(a);
     return a;
 }
 

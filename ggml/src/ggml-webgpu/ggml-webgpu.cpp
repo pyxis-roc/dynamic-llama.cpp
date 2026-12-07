@@ -3511,9 +3511,10 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_encode(webgpu_context ctx,
 }
 
 #ifdef GGML_WEBGPU_GPU_PROFILE
-static void ggml_backend_webgpu_collect_profile_results(webgpu_context &                 ctx,
-                                                        const std::vector<std::string> & pipeline_names,
-                                                        uint32_t &                       num_inflight_batches) {
+static void ggml_backend_webgpu_collect_profile_results(webgpu_context &                      ctx,
+                                                        const std::vector<std::string> &      pipeline_names,
+                                                        const std::vector<const ggml_tensor *> & pipeline_nodes,
+                                                        uint32_t &                            num_inflight_batches) {
     if (pipeline_names.empty()) {
         return;
     }
@@ -3538,6 +3539,8 @@ static void ggml_backend_webgpu_collect_profile_results(webgpu_context &        
         // WebGPU timestamps are in ns; convert to ms.
         const double elapsed_ms = double(ts_data[2 * i + 1] - ts_data[2 * i]) * 1e-6;
         ctx->shader_gpu_time_ms[pipeline_names[i]] += elapsed_ms;
+        GGML_LOG_INFO("ggml_webgpu gpu_time: tensor = %p, kernel = %s, ms = %.6f\n", (const void *) pipeline_nodes[i],
+                      pipeline_names[i].c_str(), elapsed_ms);
     }
 
     ctx->profile_timestamp_host_buf.Unmap();
@@ -3585,6 +3588,7 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
 #ifdef GGML_WEBGPU_GPU_PROFILE
     ctx->profile_timestamp_query_count = 0;
     std::vector<std::string> profile_pipeline_names;
+    std::vector<const ggml_tensor *> profile_pipeline_nodes;
 #endif
 
     ctx->active_command_encoder = ctx->global_ctx->device.CreateCommandEncoder();
@@ -3602,6 +3606,8 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
 #ifdef GGML_WEBGPU_GPU_PROFILE
             profile_pipeline_names.insert(profile_pipeline_names.end(), cmd->pipeline_names.begin(),
                                           cmd->pipeline_names.end());
+            profile_pipeline_nodes.insert(profile_pipeline_nodes.end(), cmd->pipeline_names.size(),
+                                          cgraph->nodes[node_idx]);
 #endif
         }
 
@@ -3624,10 +3630,12 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
             // flush before the next batch can overflow the QuerySet
             if (ctx->profile_timestamp_query_count + 2 * ctx->global_ctx->command_submit_batch_size >=
                 WEBGPU_MAX_PROFILE_QUERY_COUNT) {
-                ggml_backend_webgpu_collect_profile_results(ctx, profile_pipeline_names, num_inflight_batches);
+                ggml_backend_webgpu_collect_profile_results(ctx, profile_pipeline_names, profile_pipeline_nodes,
+                                                            num_inflight_batches);
                 // reset profile timestamp state
                 ctx->profile_timestamp_query_count = 0;
                 profile_pipeline_names.clear();
+                profile_pipeline_nodes.clear();
             }
 #endif
         }
@@ -3650,7 +3658,8 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
     ctx->active_command_encoder = nullptr;
 
 #ifdef GGML_WEBGPU_GPU_PROFILE
-    ggml_backend_webgpu_collect_profile_results(ctx, profile_pipeline_names, num_inflight_batches);
+    ggml_backend_webgpu_collect_profile_results(ctx, profile_pipeline_names, profile_pipeline_nodes,
+                                                num_inflight_batches);
 #endif
 
     if (contains_set_rows) {
