@@ -1027,6 +1027,7 @@ public:
     ggml_context * get_ctx() const { return ctx_compute.get(); }
 
     int64_t get_max_nodes() const;
+    int64_t get_generation() const { return generation; }
 
     void set_max_nodes(int64_t max_nodes);
 

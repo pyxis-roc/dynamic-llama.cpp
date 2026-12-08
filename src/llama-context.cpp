@@ -1836,7 +1836,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         LLAMA_LOG_INFO(
             "ubatch reuse: graph=%p, generation=%" PRId64 ", type=%d, n_tokens=%u, n_seqs=%u\n",
-            (void*) gf, res->generation, (int) gtype, ubatch.n_tokens, ubatch.n_seqs);
+            (void*) gf, res->get_generation(), (int) gtype, ubatch.n_tokens, ubatch.n_seqs);
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -1851,7 +1851,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf = model.build_graph(gparams);
         LLAMA_LOG_INFO(
             "ubatch build: graph=%p, generation=%" PRId64 ", type=%d, n_tokens=%u, n_seqs=%u\n",
-            (void*) gf, res->generation, (int) gtype, ubatch.n_tokens, ubatch.n_seqs);
+            (void*) gf, res->get_generation(), (int) gtype, ubatch.n_tokens, ubatch.n_seqs);
         ggml_print_graph_tensor_sizes(gf);
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);

@@ -1255,8 +1255,7 @@ struct test_case {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         // See https://github.com/ggml-org/llama.cpp/pull/22976 for explanation.
         if (contains_f16 && (strcmp(ggml_backend_reg_name(reg), "WebGPU") == 0 ||
-                             strcmp(ggml_backend_reg_name(reg), "DynamicWebGPU") == 0 ||
-                             strcmp(ggml_backend_reg_name(reg), "StaticWebGPU") == 0)) {
+                             strcmp(ggml_backend_reg_name(reg), "DynamicWebGPU") == 0)) {
             return std::max(max_nmse_err(), 1e-6);
         }
         return max_nmse_err();
@@ -2876,8 +2875,7 @@ struct test_set_rows : public test_case {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         if (type_dst == GGML_TYPE_Q8_0) {
             if (strcmp(ggml_backend_reg_name(reg), "WebGPU") == 0 ||
-                strcmp(ggml_backend_reg_name(reg), "DynamicWebGPU") == 0 ||
-                strcmp(ggml_backend_reg_name(reg), "StaticWebGPU") == 0) {
+                strcmp(ggml_backend_reg_name(reg), "DynamicWebGPU") == 0) {
                 return std::max(test_case::max_nmse_err(backend), 2e-7);
             }
             if (strcmp(ggml_backend_reg_name(reg), "HTP") == 0) {
